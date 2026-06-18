@@ -1,5 +1,6 @@
-// Package spawner picks a terminal backend (zellij, kitty, Warp, iTerm2,
-// Ghostty, or macOS Terminal.app) at runtime and forwards SpawnTab to it.
+// Package spawner picks a terminal backend (zellij, kitty, Ptyxis, Warp,
+// iTerm2, Ghostty, or macOS Terminal.app) at runtime and forwards
+// SpawnTab to it.
 //
 // Selection priority (highest first):
 //
@@ -10,7 +11,14 @@
 //	TERM_PROGRAM=Apple_Terminal                    → internal/terminal
 //	TERM_PROGRAM=iTerm.app                         → internal/iterm
 //	TERM_PROGRAM=ghostty                           → internal/ghostty
-//	anything else (or unset)                       → internal/iterm  (historical default)
+//	anything else (or unset)                       → internal/ptyxis on Linux
+//	                                                 (Fedora's default terminal;
+//	                                                 also self-IDs via
+//	                                                 $PTYXIS_VERSION),
+//	                                                 internal/iterm on macOS
+//
+// $FLOW_TERM=ptyxis is also a valid explicit override (e.g. to force the
+// Ptyxis backend from a non-Ptyxis Linux terminal).
 //
 // $ZELLIJ and kitty's per-window markers win over $FLOW_TERM because if
 // the user is inside a session-manager terminal, that's where their
@@ -28,10 +36,12 @@ import (
 	"flow/internal/ghostty"
 	"flow/internal/iterm"
 	"flow/internal/kitty"
+	"flow/internal/ptyxis"
 	"flow/internal/terminal"
 	"flow/internal/warp"
 	"flow/internal/zellij"
 	"os"
+	"runtime"
 )
 
 // Backend identifies which terminal app a SpawnTab call targets.
@@ -44,6 +54,7 @@ const (
 	BackendKitty    Backend = "kitty"
 	BackendWarp     Backend = "warp"
 	BackendGhostty  Backend = "ghostty"
+	BackendPtyxis   Backend = "ptyxis"
 )
 
 // Override, if non-empty, forces a backend regardless of env vars.
@@ -82,7 +93,7 @@ func Detect() Backend {
 	}
 	if v := os.Getenv("FLOW_TERM"); v != "" {
 		switch Backend(v) {
-		case BackendITerm, BackendTerminal, BackendZellij, BackendKitty, BackendWarp, BackendGhostty:
+		case BackendITerm, BackendTerminal, BackendZellij, BackendKitty, BackendWarp, BackendGhostty, BackendPtyxis:
 			return Backend(v)
 		}
 		// Unknown value falls through to TERM_PROGRAM detection.
@@ -97,6 +108,14 @@ func Detect() Backend {
 	case "ghostty":
 		return BackendGhostty
 	default:
+		// No explicit TERM_PROGRAM / FLOW_TERM / session-manager match.
+		// The osascript backends (iterm/terminal/warp/ghostty) only work
+		// on macOS, so on Linux fall back to the Ptyxis backend — Fedora's
+		// default terminal, which also self-identifies via $PTYXIS_VERSION.
+		// Keep the historical iTerm default on macOS.
+		if runtime.GOOS == "linux" || os.Getenv("PTYXIS_VERSION") != "" {
+			return BackendPtyxis
+		}
 		return BackendITerm
 	}
 }
@@ -115,6 +134,8 @@ func SpawnTab(title, cwd, command string, envVars map[string]string) error {
 		return warp.SpawnTab(title, cwd, command, envVars)
 	case BackendGhostty:
 		return ghostty.SpawnTab(title, cwd, command, envVars)
+	case BackendPtyxis:
+		return ptyxis.SpawnTab(title, cwd, command, envVars)
 	default:
 		return iterm.SpawnTab(title, cwd, command, envVars)
 	}
@@ -145,6 +166,8 @@ func FocusSession(sessionID, binary string) (bool, error) {
 		return kitty.FocusSession(sessionID, binary)
 	case BackendTerminal:
 		return terminal.FocusSession(sessionID, binary)
+	case BackendPtyxis:
+		return ptyxis.FocusSession(sessionID, binary)
 	default:
 		return iterm.FocusSession(sessionID, binary)
 	}

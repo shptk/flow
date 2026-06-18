@@ -4,9 +4,11 @@ import (
 	"flow/internal/ghostty"
 	"flow/internal/iterm"
 	"flow/internal/kitty"
+	"flow/internal/ptyxis"
 	"flow/internal/terminal"
 	"flow/internal/warp"
 	"flow/internal/zellij"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -63,6 +65,12 @@ func TestBackgroundOverrideBeatsEnv(t *testing.T) {
 // Override knob and the ZELLIJ / kitty / FLOW_TERM checks have higher
 // precedence and are checked separately below.
 func TestDetectFromEnv(t *testing.T) {
+	// With no TERM_PROGRAM/FLOW_TERM/session match, the fallback is the
+	// Ptyxis backend on Linux and iTerm on macOS.
+	osDefault := BackendITerm
+	if runtime.GOOS == "linux" {
+		osDefault = BackendPtyxis
+	}
 	cases := []struct {
 		termProgram string
 		want        Backend
@@ -71,9 +79,9 @@ func TestDetectFromEnv(t *testing.T) {
 		{"Apple_Terminal", BackendTerminal},
 		{"WarpTerminal", BackendWarp},
 		{"ghostty", BackendGhostty},
-		{"", BackendITerm},
-		{"WezTerm", BackendITerm},
-		{"vscode", BackendITerm},
+		{"", osDefault},
+		{"WezTerm", osDefault},
+		{"vscode", osDefault},
 	}
 	for _, tc := range cases {
 		t.Run(tc.termProgram, func(t *testing.T) {
@@ -81,6 +89,7 @@ func TestDetectFromEnv(t *testing.T) {
 			t.Setenv("KITTY_WINDOW_ID", "")
 			t.Setenv("TERM", "")
 			t.Setenv("FLOW_TERM", "")
+			t.Setenv("PTYXIS_VERSION", "")
 			t.Setenv("TERM_PROGRAM", tc.termProgram)
 			Override = ""
 			if got := Detect(); got != tc.want {
@@ -220,6 +229,61 @@ func TestDetectFlowTermInvalidFallsThrough(t *testing.T) {
 	}
 }
 
+// TestDetectPtyxis covers the Linux/Ptyxis backend selection: the
+// $PTYXIS_VERSION self-ID and FLOW_TERM=ptyxis both resolve to ptyxis,
+// but — unlike the session-manager markers — Ptyxis is a base terminal
+// and must NOT override an explicit FLOW_TERM or a zellij/kitty session.
+func TestDetectPtyxis(t *testing.T) {
+	t.Run("PTYXIS_VERSION self-IDs as ptyxis", func(t *testing.T) {
+		t.Setenv("ZELLIJ", "")
+		t.Setenv("KITTY_WINDOW_ID", "")
+		t.Setenv("TERM", "")
+		t.Setenv("FLOW_TERM", "")
+		t.Setenv("TERM_PROGRAM", "")
+		t.Setenv("PTYXIS_VERSION", "48.5")
+		Override = ""
+		if got := Detect(); got != BackendPtyxis {
+			t.Errorf("got %q, want %q", got, BackendPtyxis)
+		}
+	})
+	t.Run("FLOW_TERM=ptyxis explicit override", func(t *testing.T) {
+		t.Setenv("ZELLIJ", "")
+		t.Setenv("KITTY_WINDOW_ID", "")
+		t.Setenv("TERM", "")
+		t.Setenv("PTYXIS_VERSION", "")
+		t.Setenv("FLOW_TERM", "ptyxis")
+		t.Setenv("TERM_PROGRAM", "iTerm.app") // proves FLOW_TERM wins
+		Override = ""
+		if got := Detect(); got != BackendPtyxis {
+			t.Errorf("got %q, want %q", got, BackendPtyxis)
+		}
+	})
+	t.Run("FLOW_TERM beats PTYXIS_VERSION", func(t *testing.T) {
+		t.Setenv("ZELLIJ", "")
+		t.Setenv("KITTY_WINDOW_ID", "")
+		t.Setenv("TERM", "")
+		t.Setenv("PTYXIS_VERSION", "48.5")
+		t.Setenv("FLOW_TERM", "kitty")
+		t.Setenv("TERM_PROGRAM", "")
+		Override = ""
+		if got := Detect(); got != BackendKitty {
+			t.Errorf("got %q, want %q (FLOW_TERM must beat the Ptyxis env marker)", got, BackendKitty)
+		}
+	})
+	t.Run("zellij session beats PTYXIS_VERSION", func(t *testing.T) {
+		t.Setenv("KITTY_WINDOW_ID", "")
+		t.Setenv("TERM", "")
+		t.Setenv("FLOW_TERM", "")
+		t.Setenv("TERM_PROGRAM", "")
+		t.Setenv("PTYXIS_VERSION", "48.5")
+		t.Setenv("ZELLIJ", "0")
+		Override = ""
+		if got := Detect(); got != BackendZellij {
+			t.Errorf("got %q, want %q", got, BackendZellij)
+		}
+	})
+}
+
 // TestSpawnTabRoutesToITerm asserts the iterm Runner is the one called
 // when Detect() resolves to BackendITerm.
 func TestSpawnTabRoutesToITerm(t *testing.T) {
@@ -235,6 +299,29 @@ func TestSpawnTabRoutesToITerm(t *testing.T) {
 	}
 	if *calls.terminal || *calls.zellij || *calls.kitty || *calls.warp || *calls.ghostty {
 		t.Error("only iterm.Runner should be called")
+	}
+}
+
+// TestSpawnTabRoutesToPtyxis asserts the ptyxis Runner is the one called
+// when Detect() resolves to BackendPtyxis, and no other backend fires.
+func TestSpawnTabRoutesToPtyxis(t *testing.T) {
+	Override = BackendPtyxis
+	t.Cleanup(func() { Override = "" })
+
+	calls := stubAllRunners(t)
+	ptyxisCalled := false
+	oldP := ptyxis.Runner
+	ptyxis.Runner = func(args []string) error { ptyxisCalled = true; return nil }
+	t.Cleanup(func() { ptyxis.Runner = oldP })
+
+	if err := SpawnTab("title", "/tmp", "echo hi", nil); err != nil {
+		t.Fatalf("SpawnTab: %v", err)
+	}
+	if !ptyxisCalled {
+		t.Error("expected ptyxis.Runner to be called")
+	}
+	if *calls.iterm || *calls.terminal || *calls.zellij || *calls.kitty || *calls.warp || *calls.ghostty {
+		t.Error("only ptyxis backend should be called")
 	}
 }
 
