@@ -6,6 +6,7 @@ import (
 	"flow/internal/kitty"
 	"flow/internal/ptyxis"
 	"flow/internal/terminal"
+	"flow/internal/tmux"
 	"flow/internal/warp"
 	"flow/internal/zellij"
 	"runtime"
@@ -90,6 +91,7 @@ func TestDetectFromEnv(t *testing.T) {
 			t.Setenv("TERM", "")
 			t.Setenv("FLOW_TERM", "")
 			t.Setenv("PTYXIS_VERSION", "")
+			t.Setenv("TMUX", "") // tests may run inside tmux; clear so TERM_PROGRAM is what's exercised
 			t.Setenv("TERM_PROGRAM", tc.termProgram)
 			Override = ""
 			if got := Detect(); got != tc.want {
@@ -112,7 +114,7 @@ func TestOverrideBeatsEnv(t *testing.T) {
 	t.Cleanup(func() { Override = "" })
 
 	for _, want := range []Backend{
-		BackendTerminal, BackendWarp, BackendITerm, BackendKitty, BackendZellij, BackendGhostty,
+		BackendTerminal, BackendWarp, BackendITerm, BackendKitty, BackendZellij, BackendGhostty, BackendTmux,
 	} {
 		Override = want
 		if got := Detect(); got != want {
@@ -183,6 +185,7 @@ func TestDetectFlowTermOverride(t *testing.T) {
 		{"kitty", BackendKitty},
 		{"warp", BackendWarp},
 		{"ghostty", BackendGhostty},
+		{"tmux", BackendTmux},
 	}
 	for _, tc := range cases {
 		t.Run(tc.flowTerm, func(t *testing.T) {
@@ -215,6 +218,52 @@ func TestDetectKittyBeatsFlowTerm(t *testing.T) {
 	}
 }
 
+// TestDetectTmux verifies $TMUX selects the tmux backend: it beats
+// TERM_PROGRAM (a plain tmux session reports TERM_PROGRAM=tmux and used
+// to fall through to ptyxis/iTerm) but loses to $ZELLIJ, kitty, and an
+// explicit $FLOW_TERM (the documented escape hatch).
+func TestDetectTmux(t *testing.T) {
+	const tmuxEnv = "/tmp/tmux-1000/default,1234,0"
+	t.Run("TMUX set selects tmux over TERM_PROGRAM", func(t *testing.T) {
+		t.Setenv("ZELLIJ", "")
+		t.Setenv("KITTY_WINDOW_ID", "")
+		t.Setenv("TERM", "")
+		t.Setenv("FLOW_TERM", "")
+		t.Setenv("PTYXIS_VERSION", "")
+		t.Setenv("TERM_PROGRAM", "tmux")
+		t.Setenv("TMUX", tmuxEnv)
+		Override = ""
+		if got := Detect(); got != BackendTmux {
+			t.Errorf("got %q, want %q", got, BackendTmux)
+		}
+	})
+	t.Run("FLOW_TERM beats TMUX", func(t *testing.T) {
+		t.Setenv("ZELLIJ", "")
+		t.Setenv("KITTY_WINDOW_ID", "")
+		t.Setenv("TERM", "")
+		t.Setenv("FLOW_TERM", "ptyxis")
+		t.Setenv("PTYXIS_VERSION", "")
+		t.Setenv("TERM_PROGRAM", "tmux")
+		t.Setenv("TMUX", tmuxEnv)
+		Override = ""
+		if got := Detect(); got != BackendPtyxis {
+			t.Errorf("got %q, want %q (FLOW_TERM escape hatch must win)", got, BackendPtyxis)
+		}
+	})
+	t.Run("ZELLIJ beats TMUX", func(t *testing.T) {
+		t.Setenv("KITTY_WINDOW_ID", "")
+		t.Setenv("TERM", "")
+		t.Setenv("FLOW_TERM", "")
+		t.Setenv("TERM_PROGRAM", "")
+		t.Setenv("TMUX", tmuxEnv)
+		t.Setenv("ZELLIJ", "0")
+		Override = ""
+		if got := Detect(); got != BackendZellij {
+			t.Errorf("got %q, want %q", got, BackendZellij)
+		}
+	})
+}
+
 // TestDetectFlowTermInvalidFallsThrough — an unrecognized FLOW_TERM
 // value is silently ignored and TERM_PROGRAM detection takes over.
 func TestDetectFlowTermInvalidFallsThrough(t *testing.T) {
@@ -222,6 +271,7 @@ func TestDetectFlowTermInvalidFallsThrough(t *testing.T) {
 	t.Setenv("KITTY_WINDOW_ID", "")
 	t.Setenv("TERM", "")
 	t.Setenv("FLOW_TERM", "garbage-not-a-backend")
+	t.Setenv("TMUX", "")
 	t.Setenv("TERM_PROGRAM", "iTerm.app")
 	Override = ""
 	if got := Detect(); got != BackendITerm {
@@ -240,6 +290,7 @@ func TestDetectPtyxis(t *testing.T) {
 		t.Setenv("TERM", "")
 		t.Setenv("FLOW_TERM", "")
 		t.Setenv("TERM_PROGRAM", "")
+		t.Setenv("TMUX", "") // $TMUX would otherwise win over the ptyxis self-ID
 		t.Setenv("PTYXIS_VERSION", "48.5")
 		Override = ""
 		if got := Detect(); got != BackendPtyxis {
@@ -415,6 +466,26 @@ func TestSpawnTabRoutesToGhostty(t *testing.T) {
 	}
 }
 
+// TestSpawnTabRoutesToTmux asserts the tmux backend is the one invoked
+// when Detect() resolves to BackendTmux, and no other backend fires.
+func TestSpawnTabRoutesToTmux(t *testing.T) {
+	Override = BackendTmux
+	t.Cleanup(func() { Override = "" })
+	t.Setenv("FLOW_TMUX_SPLIT", "") // default split, regardless of host env
+	t.Setenv("TMUX_PANE", "%0")
+
+	calls := stubAllRunners(t)
+	if err := SpawnTab("title", "/tmp", "echo hi", nil); err != nil {
+		t.Fatalf("SpawnTab: %v", err)
+	}
+	if !*calls.tmux {
+		t.Error("expected tmux backend to be called")
+	}
+	if *calls.iterm || *calls.terminal || *calls.zellij || *calls.kitty || *calls.warp || *calls.ghostty {
+		t.Error("only tmux backend should be called")
+	}
+}
+
 // TestFocusSessionRoutesToITerm — when Detect() resolves to iTerm,
 // FocusSession invokes the iterm backend.
 func TestFocusSessionRoutesToITerm(t *testing.T) {
@@ -489,11 +560,30 @@ func TestFocusSessionRoutesToKitty(t *testing.T) {
 	}
 }
 
+// TestFocusSessionRoutesToTmux — Override=Tmux hits the tmux backend.
+// The empty ps stub yields no harness pid, so FocusSession returns
+// (false, nil) without touching tmux's list-panes/select calls.
+func TestFocusSessionRoutesToTmux(t *testing.T) {
+	Override = BackendTmux
+	t.Cleanup(func() { Override = "" })
+
+	flags := stubAllFocusBackends(t)
+	if _, err := FocusSession("11111111-2222-4333-8444-555555555555", "claude"); err != nil {
+		t.Fatalf("FocusSession: %v", err)
+	}
+	if !*flags.tmux {
+		t.Error("expected tmux focus path to be called")
+	}
+	if *flags.iterm || *flags.terminal || *flags.zellij || *flags.kitty {
+		t.Error("only tmux focus path should be called")
+	}
+}
+
 // focusFlags bundles per-backend "was called" flags so the focus
 // routing tests can assert which backend FocusSession dispatched to
 // without an awkward multi-return-value tuple.
 type focusFlags struct {
-	iterm, terminal, zellij, kitty *bool
+	iterm, terminal, zellij, kitty, tmux *bool
 }
 
 // stubAllFocusBackends replaces the per-backend PSRunner / RunnerOutput
@@ -501,7 +591,7 @@ type focusFlags struct {
 // path runs. Restores originals on cleanup.
 func stubAllFocusBackends(t *testing.T) focusFlags {
 	t.Helper()
-	var itermCalled, terminalCalled, zellijCalled, kittyCalled bool
+	var itermCalled, terminalCalled, zellijCalled, kittyCalled, tmuxCalled bool
 
 	oldITermPS := iterm.PSRunner
 	iterm.PSRunner = func() ([]byte, error) {
@@ -531,11 +621,19 @@ func stubAllFocusBackends(t *testing.T) focusFlags {
 	}
 	t.Cleanup(func() { kitty.RunnerOutput = oldKittyRO })
 
+	oldTmuxPS := tmux.PSRunner
+	tmux.PSRunner = func() ([]byte, error) {
+		tmuxCalled = true
+		return []byte(""), nil // empty ps output -> no harness pid -> (false, nil)
+	}
+	t.Cleanup(func() { tmux.PSRunner = oldTmuxPS })
+
 	return focusFlags{
 		iterm:    &itermCalled,
 		terminal: &terminalCalled,
 		zellij:   &zellijCalled,
 		kitty:    &kittyCalled,
+		tmux:     &tmuxCalled,
 	}
 }
 
@@ -560,6 +658,9 @@ func TestShellQuoteParity(t *testing.T) {
 		if got := ghostty.ShellQuote(in); got != exp {
 			t.Errorf("ghostty.ShellQuote(%q) = %q; want %q", in, got, exp)
 		}
+		if got := tmux.ShellQuote(in); got != exp {
+			t.Errorf("tmux.ShellQuote(%q) = %q; want %q", in, got, exp)
+		}
 	}
 }
 
@@ -567,7 +668,7 @@ func TestShellQuoteParity(t *testing.T) {
 // can assert on which backend SpawnTab dispatched to without an
 // awkward multi-return-value tuple.
 type runnerFlags struct {
-	iterm, terminal, zellij, kitty, warp, ghostty *bool
+	iterm, terminal, zellij, kitty, warp, ghostty, tmux *bool
 }
 
 // stubAllRunners replaces every backend's Runner (plus warp's
@@ -576,7 +677,7 @@ type runnerFlags struct {
 // cleanup.
 func stubAllRunners(t *testing.T) runnerFlags {
 	t.Helper()
-	var itermCalled, terminalCalled, zellijCalled, kittyCalled, warpCalled, ghosttyCalled bool
+	var itermCalled, terminalCalled, zellijCalled, kittyCalled, warpCalled, ghosttyCalled, tmuxCalled bool
 
 	oldITerm := iterm.Runner
 	iterm.Runner = func(args []string) error {
@@ -658,6 +759,23 @@ func stubAllRunners(t *testing.T) runnerFlags {
 	}
 	t.Cleanup(func() { ghostty.Runner = oldGhostty })
 
+	// tmux SpawnTab calls RunnerOutput first (split-window -P, which must
+	// return a pane id so the later send-keys can target it) then Runner
+	// (select-pane + send-keys). Stub both.
+	oldTmuxRO := tmux.RunnerOutput
+	tmux.RunnerOutput = func(args []string) ([]byte, error) {
+		tmuxCalled = true
+		return []byte("%1\n"), nil
+	}
+	t.Cleanup(func() { tmux.RunnerOutput = oldTmuxRO })
+
+	oldTmux := tmux.Runner
+	tmux.Runner = func(args []string) error {
+		tmuxCalled = true
+		return nil
+	}
+	t.Cleanup(func() { tmux.Runner = oldTmux })
+
 	return runnerFlags{
 		iterm:    &itermCalled,
 		terminal: &terminalCalled,
@@ -665,5 +783,6 @@ func stubAllRunners(t *testing.T) runnerFlags {
 		kitty:    &kittyCalled,
 		warp:     &warpCalled,
 		ghostty:  &ghosttyCalled,
+		tmux:     &tmuxCalled,
 	}
 }

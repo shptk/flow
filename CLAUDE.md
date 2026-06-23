@@ -64,6 +64,8 @@ flow/
 │   │   └── warp.go
 │   ├── zellij/                      # zellij tab spawning
 │   │   └── zellij.go
+│   ├── tmux/                        # tmux pane/window spawning ($TMUX)
+│   │   └── tmux.go
 │   └── spawner/                     # backend selection + dispatch
 │       └── spawner.go
 ├── Makefile
@@ -78,7 +80,8 @@ flow/
 
 - **`internal/app`** — all CLI command handlers, dispatch, shared helpers. One file per subcommand. Imports `flowdb` and `spawner`.
 - **`internal/flowdb`** — schema DDL, model structs (`Project`, `Task`, `Workdir`), scan helpers, CRUD queries, migrations. All DB access via `database/sql` + `modernc.org/sqlite`.
-- **`internal/spawner`** — picks a terminal backend at runtime (`$ZELLIJ` > `$FLOW_TERM` > `$TERM_PROGRAM` > historical iTerm default) and forwards `SpawnTab` to it. Exposes `Override` for test pinning.
+- **`internal/spawner`** — picks a terminal backend at runtime (`$ZELLIJ` > kitty > `$FLOW_TERM` > `$TMUX` > `$TERM_PROGRAM` > Ptyxis-on-Linux / iTerm default) and forwards `SpawnTab`/`FocusSession` to it. Exposes `Override` for test pinning.
+- **`internal/tmux`** — tmux pane/window spawning via the `tmux` CLI. Active when `$TMUX` is set. `SpawnTab` splits the current window (`split-window`, targeted at `$TMUX_PANE`) — direction set by `$FLOW_TMUX_SPLIT` (`h` default / `v` / `window`) — then `send-keys` the command. `FocusSession` maps a live harness PID → its pane via `ps` ancestry + `list-panes`. Exposes `Runner`/`RunnerOutput`/`PSRunner` for test mocking.
 - **`internal/iterm`** — osascript-based iTerm2 tab spawning. Exposes `iterm.Runner` for test mocking.
 - **`internal/terminal`** — osascript-based macOS Terminal.app tab spawning. Requires Accessibility for the cmd-T keystroke via System Events.
 - **`internal/warp`** — Warp tab spawning via `warp://action/new_tab` URI + osascript keystroke of a self-deleting per-spawn shell script. Exposes `warp.Runner`, `warp.OpenURL`, `warp.WriteScript` for test mocking. Requires Accessibility (same gate as Terminal.app).

@@ -7,6 +7,9 @@
 //	$ZELLIJ set                                    → internal/zellij
 //	$KITTY_WINDOW_ID set or $TERM=xterm-kitty      → internal/kitty
 //	$FLOW_TERM=<valid backend>                     → that backend (user override)
+//	$TMUX set                                      → internal/tmux
+//	                                                 (split a pane in the
+//	                                                 current tmux window)
 //	TERM_PROGRAM=WarpTerminal                      → internal/warp
 //	TERM_PROGRAM=Apple_Terminal                    → internal/terminal
 //	TERM_PROGRAM=iTerm.app                         → internal/iterm
@@ -18,7 +21,8 @@
 //	                                                 internal/iterm on macOS
 //
 // $FLOW_TERM=ptyxis is also a valid explicit override (e.g. to force the
-// Ptyxis backend from a non-Ptyxis Linux terminal).
+// Ptyxis backend from a non-Ptyxis Linux terminal). $FLOW_TERM=tmux is
+// likewise valid.
 //
 // $ZELLIJ and kitty's per-window markers win over $FLOW_TERM because if
 // the user is inside a session-manager terminal, that's where their
@@ -27,6 +31,13 @@
 // invocations, Hyper, wezterm, etc.) opt into a specific backend
 // without relying on TERM_PROGRAM. Unknown values silently fall
 // through to TERM_PROGRAM detection.
+//
+// $TMUX is checked AFTER $FLOW_TERM (not before, like $ZELLIJ) so the
+// documented escape hatch above keeps working — a tmux-inside-Warp user
+// who set $FLOW_TERM=warp still gets Warp. But it's checked BEFORE
+// TERM_PROGRAM so a plain tmux session (which reports TERM_PROGRAM=tmux,
+// previously falling through to ptyxis/iTerm and popping a detached
+// window) instead opens a pane in the current tmux window.
 //
 // The Override var lets tests pin the backend deterministically without
 // having to set env vars via t.Setenv.
@@ -38,6 +49,7 @@ import (
 	"flow/internal/kitty"
 	"flow/internal/ptyxis"
 	"flow/internal/terminal"
+	"flow/internal/tmux"
 	"flow/internal/warp"
 	"flow/internal/zellij"
 	"os"
@@ -55,6 +67,7 @@ const (
 	BackendWarp     Backend = "warp"
 	BackendGhostty  Backend = "ghostty"
 	BackendPtyxis   Backend = "ptyxis"
+	BackendTmux     Backend = "tmux"
 )
 
 // Override, if non-empty, forces a backend regardless of env vars.
@@ -93,10 +106,17 @@ func Detect() Backend {
 	}
 	if v := os.Getenv("FLOW_TERM"); v != "" {
 		switch Backend(v) {
-		case BackendITerm, BackendTerminal, BackendZellij, BackendKitty, BackendWarp, BackendGhostty, BackendPtyxis:
+		case BackendITerm, BackendTerminal, BackendZellij, BackendKitty, BackendWarp, BackendGhostty, BackendPtyxis, BackendTmux:
 			return Backend(v)
 		}
 		// Unknown value falls through to TERM_PROGRAM detection.
+	}
+	// Inside tmux (which exports $TMUX in every pane) the natural place
+	// for a new session is a pane in the current window. Checked after
+	// $FLOW_TERM (preserving the escape hatch) but before TERM_PROGRAM
+	// (so plain tmux no longer falls through to ptyxis/iTerm).
+	if os.Getenv("TMUX") != "" {
+		return BackendTmux
 	}
 	switch os.Getenv("TERM_PROGRAM") {
 	case "Apple_Terminal":
@@ -136,6 +156,8 @@ func SpawnTab(title, cwd, command string, envVars map[string]string) error {
 		return ghostty.SpawnTab(title, cwd, command, envVars)
 	case BackendPtyxis:
 		return ptyxis.SpawnTab(title, cwd, command, envVars)
+	case BackendTmux:
+		return tmux.SpawnTab(title, cwd, command, envVars)
 	default:
 		return iterm.SpawnTab(title, cwd, command, envVars)
 	}
@@ -168,6 +190,8 @@ func FocusSession(sessionID, binary string) (bool, error) {
 		return terminal.FocusSession(sessionID, binary)
 	case BackendPtyxis:
 		return ptyxis.FocusSession(sessionID, binary)
+	case BackendTmux:
+		return tmux.FocusSession(sessionID, binary)
 	default:
 		return iterm.FocusSession(sessionID, binary)
 	}
